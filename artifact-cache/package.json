@@ -1,0 +1,28 @@
+{
+  "name": "artifact-cache",
+  "version": "1.0.0",
+  "private": true,
+  "description": "本地持久化产物缓存：多进程共享、乱序分段写入、崩溃接手、容量硬上限与分级回收",
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "bin": {
+    "artifact-cache": "dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "pretest": "tsc -p tsconfig.test.json",
+    "test": "node --test 'dist-test/tests/**/*.test.js'"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.0.0"
+  }
+}
