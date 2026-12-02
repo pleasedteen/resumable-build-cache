@@ -11,18 +11,33 @@
  *   artifact-cache usage  <root> <capacityBytes> <stagingTtlMs>
  *   artifact-cache prune  <root> <capacityBytes> <stagingTtlMs> [needBytes]
  *
+ * 构建快照（按构建名把一组指定的已完成轮次一次发布为新版）：
+ *   artifact-cache snap-publish <root> <cap> <ttl> <build> <membersJson>
+ *       membersJson 形如 [{"artifactId":"web","round":3},{"artifactId":"data","round":7}]
+ *   artifact-cache snap-show    <root> <cap> <ttl> <build> [version]
+ *   artifact-cache snap-read    <root> <cap> <ttl> <build> <memberId> <outFile> [version]
+ *
  * 所有结果以单行 JSON 打印到 stdout，错误打印到 stderr 并以非零码退出。
  */
 import { readFileSync, writeFileSync } from 'node:fs';
 import { ArtifactCache } from './index.js';
 import { sha256 } from './util.js';
 import { toError } from './util.js';
+import type { SnapshotMemberRef } from './model.js';
 
 async function main(): Promise<void> {
-  const [cmd, root, capacityStr, ttlStr, ...rest] = process.argv.slice(2);
-  if (!cmd || !root || !capacityStr || !ttlStr) {
+  const [cmdRaw, root, capacityStr, ttlStr, ...rest] = process.argv.slice(2);
+  if (!cmdRaw || !root || !capacityStr || !ttlStr) {
     throw new Error('参数不足，见文件头用法说明');
   }
+  // 快照子命令的常见别名，便于脚本/外部调用方按不同命名习惯接入。
+  const CMD_ALIASES: Record<string, string> = {
+    'snapshot-publish': 'snap-publish',
+    'publish-snapshot': 'snap-publish',
+    'snapshot-show': 'snap-show',
+    'snapshot-read': 'snap-read',
+  };
+  const cmd = CMD_ALIASES[cmdRaw] ?? cmdRaw;
   const cache = await ArtifactCache.open({
     root,
     capacityBytes: Number(capacityStr),
@@ -70,6 +85,36 @@ async function main(): Promise<void> {
       case 'prune': {
         const need = rest[0] ? Number(rest[0]) : 0;
         console.log(JSON.stringify(await cache.pruneNow(need), null, 2));
+        break;
+      }
+      case 'snap-publish': {
+        const [build, membersJson] = rest;
+        const members = JSON.parse(membersJson!) as SnapshotMemberRef[];
+        const manifest = await cache.publishBuildSnapshot(build!, members);
+        console.log(JSON.stringify(manifest, null, 2));
+        break;
+      }
+      case 'snap-show': {
+        const [build, versionArg] = rest;
+        const version = versionArg ? Number(versionArg) : undefined;
+        // 只读清单：直接走打开流程会登记租约，CLI 一次性命令不持有句柄，
+        // 因此用 readSnapshotMember 之外的方式——打开后立即关闭。
+        const view = await cache.openBuildSnapshot(build!, version);
+        try {
+          console.log(JSON.stringify(view.manifest, null, 2));
+        } finally {
+          await view.close();
+        }
+        break;
+      }
+      case 'snap-read': {
+        const [build, memberId, outFile, versionArg] = rest;
+        const version = versionArg ? Number(versionArg) : undefined;
+        const data = await cache.readSnapshotMember(build!, memberId!, version);
+        writeFileSync(outFile!, data);
+        console.log(
+          JSON.stringify({ ok: true, build, member: memberId, version: version ?? null, bytes: data.length }),
+        );
         break;
       }
       default:

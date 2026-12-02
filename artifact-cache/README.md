@@ -8,7 +8,7 @@
 
 ```bash
 npm install
-npm test          # 一条命令：编译并运行全部 23 个测试（实测约 2 秒，远低于 80 秒）
+npm test          # 一条命令：编译并运行全部 34 个测试（实测约 2 秒，远低于 80 秒）
 ```
 
 测试覆盖真实多进程场景（`tests/worker.ts` 是独立进程夹具，由父进程 SIGKILL）：
@@ -19,6 +19,8 @@ npm test          # 一条命令：编译并运行全部 23 个测试（实测�
 | 真实多进程接手、强杀、陈旧锁、并行读、轮次隔离、硬上限 | `tests/multiprocess.test.ts` |
 | TTL 暂存回收、完成产物 LRU、读保护与租约释放、刚好占满额度、自动回收 | `tests/reclamation.test.ts` |
 | 崩溃在各写入窗口、孤儿临时副本、跨进程正文损坏、逐份计费 | `tests/crash.test.ts` |
+| 构建快照发布/版本替换、整组校验失败保留旧版、分次与分块完整校验、零额外计费、整版租约保护、未打开快照整版未命中 | `tests/snapshot.test.ts` |
+| 快照发布切换中 SIGKILL（确定性窗口 + 随机窗口多代）、并发探针一致性、快照读进程被强杀后容量回收 | `tests/snapshot-multiprocess.test.ts` |
 
 仅在测试期使用临时目录（`os.tmpdir()` 下），结束自动清理。
 
@@ -61,12 +63,85 @@ const data = await cache.read('my-artifact');
 | `queryGaps(id)` | 返回当前轮次缺口列表，仅依赖元数据 |
 | `read(id)` | 完整 sha256 校验后交付正文，损坏抛 `ArtifactCorruptError` |
 | `readToFile(id, dest)` | 流式校验并写到目标文件 |
+| `publishBuildSnapshot(build, members, opts?)` | 按构建名把一组**指定的已完成轮次**整组校验后一次发布为新版本；失败保留旧版 |
+| `openBuildSnapshot(build, version?)` | 打开当前（或指定）快照版本，返回 `BuildSnapshotView` 并登记覆盖全版成员的读租约 |
+| `readSnapshotMember(build, id, version?)` | 一次性打开→完整校验读取单个成员→关闭释放租约 |
 | `pruneNow(needBytes?)` | 手动触发回收 |
 | `usage()` | 当前计费明细（completed / staging / unconfirmedTmp） |
 | `list()` | 列出磁盘上仍保留的产物状态 |
 
+`BuildSnapshotView`（`openBuildSnapshot` 返回）的方法：
+
+| 方法 | 说明 |
+| --- | --- |
+| `version` / `buildName` / `members` | 本版不可变清单（成员固定到 `artifactId + round + length + digest`） |
+| `read(artifactId)` | 读取该版选定成员的完整正文，每次都完整 sha256 校验 |
+| `readRange(artifactId, offset, length)` | **先完整读取并校验整个正文**，通过后返回区间切片；支持分次读取 |
+| `readToFile(artifactId, dest)` | 流式完整校验并落盘 |
+| `close()` | 释放覆盖全版成员的读保护租约（重复调用幂等） |
+
 错误类型：`CapacityExceededError`、`ArtifactNotFoundError`、`InvalidWriteError`、
-`ArtifactCorruptError`、`ArtifactIncompleteError`（均导出）。
+`ArtifactCorruptError`、`ArtifactIncompleteError`（均导出）；快照另有
+`BuildSnapshotError`、`InvalidSnapshotError`、`SnapshotNotFoundError`
+（构建从未发布）、`SnapshotUnavailableError`（整版有成员被回收/缺失，
+错误对象带 `buildName/version/missingMembers`）。
+
+### 构建快照（Build Snapshot）
+
+把“一次构建产出的一组产物轮次”按**构建名**发布为一个不可变版本，供下游
+Node.js 调用方整组打开、分次读取：
+
+```ts
+import { ArtifactCache } from 'artifact-cache';
+
+const cache = await ArtifactCache.open({ root: '/var/lib/my-build-cache', capacityBytes: 512 << 20, stagingTtlMs: 30 * 60_000 });
+
+// 构建进程已经把 web@r3、data@r7 两个【已完成】轮次写入缓存。
+// 发布是整组事务：逐项核对轮次存在、已完成、正文完整 sha256；
+// 任一成员失败都会抛错，current 指针不动，线上仍是旧版。
+const snap = await cache.publishBuildSnapshot('release-2026-12-02', [
+  { artifactId: 'web', round: 3 },
+  { artifactId: 'data', round: 7 },
+]);
+console.log(snap.version); // 该构建内单调递增的版本号，永不复用
+
+// 下游打开当前版：打开即登记一个覆盖 web+data 全部成员的读保护租约。
+const view = await cache.openBuildSnapshot('release-2026-12-02');
+view.version;            // 2
+view.members;            // [{ artifactId:'web', round:3, expectedLength, expectedDigest }, ...]
+
+// 打开后可分次读取该版选定正文；句柄固定在发布时的轮次上，
+// 之后同标识重建出新轮次、同构建发布新版，都不影响本句柄。
+const web = await view.read('web');                 // 整份，每次完整校验
+const chunk = await view.readRange('data', 0, 4096); // 分块：仍整文校验后给切片
+await view.readToFile('web', '/tmp/web.tar');        // 流式校验落盘
+
+// 读完关闭，解除全版保护；不 close 也没关系——读进程退出或被 SIGKILL 后，
+// 租约凭 pid + /proc starttime 被下次缓存操作识别为陈旧并清除。
+await view.close();
+```
+
+快照的关键语义与实现对照：
+
+- **整组验证、失败保留原版**：验证与版本号分配在同一把跨进程锁内、任何落盘
+  切换之前完成；新版本清单先原子写入 `builds/<name>/versions/v<N>.json`，
+  再用一次原子 rename 替换 `builds/<name>/current.json` 指针（唯一切换点）。
+- **强杀切换的读者不变量**：指针文件始终是“临时文件 + fsync + rename”的
+  完整文件，发布进程在切换途中被 `SIGKILL`，新读者只能读到完整的旧版指针
+  或完整的新版指针；被强杀留下的陈旧全局锁由等待者按 pid+starttime 确认
+  死亡后接管，孤儿版本清单占用的版本号永不复用。
+- **分次读取、每次完整校验**：`read` / `readRange` / `readToFile` 都按清单
+  固定的摘要重新完整校验正文（`readRange` 也会哈希整个正文而非只校验切片），
+  正文损坏一律抛 `ArtifactCorruptError`，读取失败。
+- **复用正文、共享硬额度**：快照不复制 `body.bin`，计费口径与 `usage()` 完全
+  不变（清单/租约是元数据不计费），快照成员就是普通完成产物，参与同一容量
+  硬上限与 TTL/LRU 回收。
+- **打开保护整版、退出/强杀解除**：一个快照租约文件的 `artifactIds` 列出
+  全版成员，回收时逐个匹配跳过；`close()` 立即删租约，进程死亡后由
+  `reconcile()` 的陈旧租约回收自动解除。
+- **未打开快照的整版未命中**：从未打开过的快照没有租约保护，其成员轮次一旦
+  被容量回收，之后 `openBuildSnapshot(build)`（或指定版本）会因任一成员
+  缺失而抛 `SnapshotUnavailableError`——整版不可打开，不会交付残缺组合。
 
 ### 命令行
 
@@ -78,6 +153,10 @@ node dist/cli.js gaps  <root> <cap> <ttl> <id>
 node dist/cli.js read  <root> <cap> <ttl> <id> <outFile>
 node dist/cli.js usage <root> <cap> <ttl>
 node dist/cli.js prune <root> <cap> <ttl> [needBytes]
+# 构建快照：membersJson 为 [{"artifactId":"web","round":3}, ...]
+node dist/cli.js snap-publish <root> <cap> <ttl> <build> <membersJson>
+node dist/cli.js snap-show    <root> <cap> <ttl> <build> [version]
+node dist/cli.js snap-read    <root> <cap> <ttl> <build> <memberId> <outFile> [version]
 ```
 
 ## 磁盘布局
@@ -86,12 +165,17 @@ node dist/cli.js prune <root> <cap> <ttl> [needBytes]
 <root>/
 ├── state.json                  # 全局状态：每个标识的当前轮次号
 ├── locks/global.lock           # 跨进程互斥锁（硬链接原子占名）
-├── reads/lease-*.json          # 读保护租约（pid + /proc starttime）
+├── reads/lease-*.json          # 单产物读保护租约（pid + /proc starttime）
+├── reads/snap-lease-*.json     # 构建快照整版租约（artifactIds 覆盖全版成员）
+├── builds/<buildName>/
+│   ├── current.json            # 当前版本指针 { buildName, version }（原子 rename 切换）
+│   └── versions/
+│       └── v0000000002.json    # 不可变快照清单：成员固定到 artifactId+round+摘要
 └── artifacts/<artifactId>/
     └── r0000000003/            # 轮次目录，轮次号单调递增、永不复用
         ├── meta.json           # 预期长度/摘要、已确认段索引、lastByteAt、lastReadAt
         ├── tmp/seg-*.tmp       # 已确认段的临时副本（每段一份，重试不重复）
-        └── body.bin            # 收齐并校验通过后合并出的正文
+        └── body.bin            # 收齐并校验通过后合并出的正文（快照直接复用，不复制）
 ```
 
 ## 设计要点与需求对照

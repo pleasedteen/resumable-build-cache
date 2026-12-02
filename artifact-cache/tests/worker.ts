@@ -15,8 +15,18 @@
  *   {op:"holdLock", ms}        持有全局锁 ms（测试锁竞争）
  *   {op:"usage"} / {op:"list"} / {op:"prune", need?}
  *   {op:"ping"} / {op:"close"}
+ *
+ * 构建快照：
+ *   {op:"snapPublish", build, members:[{artifactId,round}], holdBeforePointerMs?}
+ *   {op:"snapHold", build, holdMs, version?}          打开整版并持有租约后回复 holding，再睡眠
+ *   {op:"snapReadAll", build, version?}              打开当前版，逐个成员完整读取后关闭
+ *   {op:"snapProbe", build, iterations}              循环打开/读全成员/关闭，返回每次采样
+ *   {op:"snapPin", build, version?}                  跨命令保持一个打开的快照句柄
+ *   {op:"snapPinnedRead", ids?}                       读取已 pin 句柄的成员（默认全部）
+ *   {op:"snapPinnedClose"}                            关闭 pin 的句柄并释放租约
  */
 import { ArtifactCache } from '../src/index.js';
+import type { BuildSnapshotView, SnapshotMemberRef } from '../src/index.js';
 import { sha256 } from '../src/util.js';
 
 interface Command {
@@ -25,6 +35,10 @@ interface Command {
 }
 
 let cache: ArtifactCache | null = null;
+/** snapHold 期间保持引用，防止句柄被回收（保护本身由租约文件承载）。 */
+let heldSnapshot: BuildSnapshotView | null = null;
+/** snapPin 跨命令持有的快照句柄：用于验证他进程发布新版后旧句柄仍固定旧版。 */
+let pinnedSnapshot: BuildSnapshotView | null = null;
 
 function reply(value: unknown): void {
   process.stdout.write(JSON.stringify(value) + '\n');
@@ -101,6 +115,117 @@ async function handle(cmd: Command): Promise<void> {
       const lock = (c as unknown as { lock: { withLock<T>(f: () => Promise<T>): Promise<T> } }).lock;
       await lock.withLock(() => new Promise((r) => setTimeout(r, cmd.ms as number)));
       reply({ ok: true });
+      return;
+    }
+    case 'snapPublish': {
+      const members = cmd.members as SnapshotMemberRef[];
+      const holdMs = cmd.holdBeforePointerMs as number | undefined;
+      const manifest = await cache!.publishBuildSnapshot(
+        cmd.build as string,
+        members,
+        holdMs
+          ? {
+              // 确定性切换窗口：清单已落盘、指针未翻转，持锁睡眠后再切换。
+              beforeSwitch: () => new Promise((r) => setTimeout(r, holdMs)),
+            }
+          : undefined,
+      );
+      reply({ ok: manifest });
+      return;
+    }
+    case 'snapHold': {
+      // 打开快照建立覆盖全版成员的租约，回复 holding 后保持句柄与睡眠；
+      // 父进程看到 holding 即可确信租约文件已落盘，随后可 SIGKILL 本进程。
+      const version = (cmd.version as number | undefined) ?? undefined;
+      const view = await cache!.openBuildSnapshot(cmd.build as string, version);
+      heldSnapshot = view;
+      reply({
+        ok: {
+          holding: true,
+          version: view.version,
+          artifactIds: view.members.map((m) => m.artifactId),
+        },
+      });
+      await new Promise((r) => setTimeout(r, cmd.holdMs as number));
+      await view.close();
+      heldSnapshot = null;
+      reply({ ok: { released: true } });
+      return;
+    }
+    case 'snapReadAll': {
+      const version = (cmd.version as number | undefined) ?? undefined;
+      const view = await cache!.openBuildSnapshot(cmd.build as string, version);
+      try {
+        const members = [];
+        for (const m of view.members) {
+          const data = await view.read(m.artifactId);
+          members.push({
+            artifactId: m.artifactId,
+            round: m.round,
+            length: data.length,
+            b64: data.toString('base64'),
+          });
+        }
+        reply({ ok: { build: view.buildName, version: view.version, members } });
+      } finally {
+        await view.close();
+      }
+      return;
+    }
+    case 'snapProbe': {
+      const iterations = (cmd.iterations as number) ?? 10;
+      const samples: Array<{
+        version: number;
+        members: Array<{ id: string; b64: string }>;
+      }> = [];
+      for (let i = 0; i < iterations; i++) {
+        const view = await cache!.openBuildSnapshot(cmd.build as string);
+        try {
+          const members: Array<{ id: string; b64: string }> = [];
+          for (const m of view.members) {
+            const data = await view.read(m.artifactId); // 每次完整校验
+            members.push({ id: m.artifactId, b64: data.toString('base64') });
+          }
+          samples.push({ version: view.version, members });
+        } finally {
+          await view.close();
+        }
+      }
+      reply({ ok: { samples } });
+      return;
+    }
+    case 'snapPin': {
+      // 跨命令保持打开的快照句柄（不关闭、不睡眠），后续用 snapPinnedRead 读取。
+      if (pinnedSnapshot) await pinnedSnapshot.close().catch(() => undefined);
+      const version = (cmd.version as number | undefined) ?? undefined;
+      pinnedSnapshot = await cache!.openBuildSnapshot(cmd.build as string, version);
+      reply({
+        ok: {
+          pinned: true,
+          version: pinnedSnapshot.version,
+          members: pinnedSnapshot.members.map((m) => ({
+            artifactId: m.artifactId,
+            round: m.round,
+          })),
+        },
+      });
+      return;
+    }
+    case 'snapPinnedRead': {
+      if (!pinnedSnapshot) throw new Error('没有已 pin 的快照句柄');
+      const ids = (cmd.ids as string[] | undefined) ?? pinnedSnapshot.members.map((m) => m.artifactId);
+      const members = [];
+      for (const id of ids) {
+        const data = await pinnedSnapshot.read(id);
+        members.push({ id, b64: data.toString('base64'), length: data.length });
+      }
+      reply({ ok: { version: pinnedSnapshot.version, members } });
+      return;
+    }
+    case 'snapPinnedClose': {
+      await pinnedSnapshot?.close().catch(() => undefined);
+      pinnedSnapshot = null;
+      reply({ ok: { closed: true } });
       return;
     }
     default:

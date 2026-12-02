@@ -56,3 +56,48 @@ export class ArtifactIncompleteError extends CacheError {
     this.name = 'ArtifactIncompleteError';
   }
 }
+
+/** 构建快照相关错误的公共基类。 */
+export class BuildSnapshotError extends CacheError {
+  constructor(message: string) {
+    super(message);
+    this.name = 'BuildSnapshotError';
+  }
+}
+
+/** 构建名从未发布过任何快照版本（当前指针不存在）。 */
+export class SnapshotNotFoundError extends BuildSnapshotError {
+  constructor(public readonly buildName: string) {
+    super(`构建快照 ${buildName} 不存在：尚未发布任何版本`);
+    this.name = 'SnapshotNotFoundError';
+  }
+}
+
+/**
+ * 打开快照时整版未命中：清单指向的版本中至少一个成员轮次已被容量回收
+ * （或轮次/正文缺失）。快照是整组语义，任一成员不可用则整版不可打开，
+ * 不会交付残缺版本。
+ */
+export class SnapshotUnavailableError extends BuildSnapshotError {
+  constructor(
+    public readonly buildName: string,
+    public readonly version: number | null,
+    public readonly missingMembers: string[],
+  ) {
+    const v = version === null ? '' : ` v${version}`;
+    super(
+      `构建快照 ${buildName}${v} 整版未命中：以下成员轮次缺失或已被回收（${missingMembers.join(
+        '、',
+      )}）`,
+    );
+    this.name = 'SnapshotUnavailableError';
+  }
+}
+
+/** 快照发布/打开参数非法（构建名、成员列表、版本号等）。 */
+export class InvalidSnapshotError extends BuildSnapshotError {
+  constructor(message: string) {
+    super(message);
+    this.name = 'InvalidSnapshotError';
+  }
+}
